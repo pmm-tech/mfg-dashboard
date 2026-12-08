@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.image-tag.outputs.version }}
     
     steps:
       - name: Checkout code
@@ -81,6 +83,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.image-tag.outputs.version }}
     
     steps:
       - name: Checkout code
@@ -129,3 +133,44 @@ jobs:
       - name: Image digest
         run: |
           echo "Nginx image pushed with tag: ${{ steps.image-tag.outputs.version }}"
+
+  # Both images (cms + nginx) are pushed by the two jobs above. Only after
+  # both succeed do we ask the central GitOps repo (pmm-tech/rancher-fleet-cd)
+  # to bump the two tag fields together, so php and nginx can never drift.
+  # The central workflow opens one prod PR per field for review (no auto-merge).
+  dispatch-gitops:
+    needs: [build-and-push-cms, build-and-push-nginx]
+    if: needs.build-and-push-cms.outputs.version != '' && needs.build-and-push-cms.outputs.version != 'latest'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image_field: ['.php.image.tag', '.nginx.image.tag']
+
+    steps:
+      - name: Mint GitOps dispatch token
+        id: gitops
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID || secrets.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: pmm-tech
+          repositories: rancher-fleet-cd
+
+      - name: Dispatch image bump
+        env:
+          GH_TOKEN: ${{ steps.gitops.outputs.token }}
+          IMAGE_FIELD: ${{ matrix.image_field }}
+          TAG: ${{ needs.build-and-push-cms.outputs.version }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          jq -n --arg app_path "apps/mfg-support-app/mfg-dashboard" \
+                --arg image_field "$IMAGE_FIELD" \
+                --arg tag "$TAG" \
+                --arg env "prod" \
+                --arg source_repo "$SOURCE_REPO" \
+                --arg source_sha "$SOURCE_SHA" \
+                '{event_type: "bump-image", client_payload: {app_path: $app_path, image_field: $image_field, tag: $tag, env: $env, source_repo: $source_repo, source_sha: $source_sha}}' \
+          | gh api repos/pmm-tech/rancher-fleet-cd/dispatches --method POST --input -
